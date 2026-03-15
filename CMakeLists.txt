@@ -11,12 +11,16 @@ enable_testing()
 # Include directories
 include_directories(include)
 
+find_package(OpenSSL REQUIRED)
+find_package(Threads REQUIRED)
+
 # Library target
 add_library(bos_core
     src/mergesplit.cpp
     src/orp.cpp
     src/bos.cpp
 )
+target_link_libraries(bos_core PUBLIC OpenSSL::Crypto Threads::Threads)
 
 # Tests
 add_executable(test_route_bit tests/test_route_bit.cpp)

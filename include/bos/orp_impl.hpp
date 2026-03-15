@@ -6,7 +6,9 @@
 #include "bos/util.hpp"
 #include <algorithm>
 #include <cmath>
-#include <random>
+#include <future>
+#include <openssl/rand.h>
+#include <thread>
 
 namespace bos {
 
@@ -51,11 +53,11 @@ bucket_orp(const std::vector<Element<PAYLOAD_BYTES>> &input_real, size_t Z,
   }
 
   // 5) assign random dest in [0, B-1] for all elems
-  std::mt19937_64 rng(seed);
-  std::uniform_int_distribution<uint32_t> dest_dist(0, (uint32_t)B - 1);
-
+  uint32_t dest_mask = (uint32_t)B - 1;
   for (auto &e : elems) {
-    e.dest = dest_dist(rng);
+    uint32_t r;
+    RAND_bytes((unsigned char *)&r, sizeof(r));
+    e.dest = r & dest_mask;
   }
 
   // 6) layout into vector<Bucket> buckets(B) each of size Z
@@ -78,31 +80,67 @@ bucket_orp(const std::vector<Element<PAYLOAD_BYTES>> &input_real, size_t Z,
   for (auto &b : next_buckets)
     b.e.resize(Z);
 
+  unsigned int num_workers = std::thread::hardware_concurrency();
+  if (num_workers == 0) num_workers = 8;
+
   for (size_t stage = 0; stage < L; ++stage) {
     size_t distance = 1ULL << (L - 1 - stage);
 
-    // pair buckets
+    std::vector<std::pair<size_t, size_t>> tasks;
     for (size_t base = 0; base < B; base += 2 * distance) {
       for (size_t off = 0; off < distance; ++off) {
-        size_t i0 = base + off;
-        size_t i1 = base + off + distance;
+        tasks.emplace_back(base + off, base + off + distance);
+      }
+    }
 
+    auto worker = [&](size_t start, size_t end) {
+      for (size_t i = start; i < end; ++i) {
+        size_t i0 = tasks[i].first;
+        size_t i1 = tasks[i].second;
         mergesplit(buckets[i0], buckets[i1], next_buckets[i0], next_buckets[i1],
                    stage, B, Z);
       }
+    };
+
+    std::vector<std::future<void>> futures;
+    size_t chunk = (tasks.size() + num_workers - 1) / num_workers;
+    for (size_t w = 0; w < num_workers; ++w) {
+      size_t start = w * chunk;
+      size_t end = std::min(start + chunk, tasks.size());
+      if (start < end) {
+        futures.push_back(std::async(std::launch::async, worker, start, end));
+      }
     }
+    for (auto &f : futures) f.get();
+
     std::swap(buckets, next_buckets);
   }
 
-  // 8) obliviously permute within each bucket
-  std::uniform_int_distribution<uint32_t> key_dist;
-  for (size_t i = 0; i < B; ++i) {
-    for (auto &e : buckets[i].e) {
-      e.perm_key = key_dist(rng);
+  // 8) obliviously permute within each bucket (parallelized)
+  {
+    auto sort_worker = [&](size_t start, size_t end) {
+      for (size_t i = start; i < end; ++i) {
+        for (auto &e : buckets[i].e) {
+          uint32_t r;
+          RAND_bytes((unsigned char *)&r, sizeof(r));
+          e.perm_key = r;
+        }
+        bitonic_sort_network(buckets[i].e, [](const Element<PAYLOAD_BYTES> &el) {
+          return Key2{el.perm_key, el.is_dummy};
+        });
+      }
+    };
+
+    std::vector<std::future<void>> futures;
+    size_t chunk = (B + num_workers - 1) / num_workers;
+    for (size_t w = 0; w < num_workers; ++w) {
+      size_t start = w * chunk;
+      size_t end = std::min(start + chunk, B);
+      if (start < end) {
+        futures.push_back(std::async(std::launch::async, sort_worker, start, end));
+      }
     }
-    bitonic_sort_network(buckets[i].e, [](const Element<PAYLOAD_BYTES> &el) {
-      return Key2{el.perm_key, el.is_dummy};
-    });
+    for (auto &f : futures) f.get();
   }
 
   // 9) concatenate buckets into output vector

@@ -1,4 +1,19 @@
 build/
+results/
+venv/
+__pycache__/
+media/
+
+# Ignore all markdown and LaTeX deliverables EXCEPT the main README
+*.md
+!README.md
+*.tex
+*.pdf
+
+# Ignore ad-hoc scripts not part of the main codebase
+bos_animations.py
+
+# System files
 .DS_Store
 .vscode/
 *.o
